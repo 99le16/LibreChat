@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events';
 import { logger } from '@librechat/data-schemas';
-import { fetch as undiciFetch, Agent } from 'undici';
+import { fetch as undiciFetch, Agent, EnvHttpProxyAgent } from 'undici';
 import {
   StdioClientTransport,
   getDefaultEnvironment,
@@ -25,6 +25,37 @@ import { withTimeout } from '~/utils/promise';
 import { mcpConfig } from './mcpConfig';
 
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
+
+/**
+ * Creates an undici Agent that respects PROXY/NO_PROXY env vars.
+ *
+ * When PROXY is unset, returns a stock Agent (optionally with the caller-
+ * supplied connect hook for SSRF protection). When PROXY is set, returns an
+ * EnvHttpProxyAgent — the connect hook is intentionally dropped because the
+ * socket connects to the proxy host, not the target host, so a target-IP
+ * SSRF check at connect time is not meaningful. The corporate proxy itself
+ * is the trust boundary for proxied requests.
+ *
+ * NO_PROXY is read from the environment by EnvHttpProxyAgent natively.
+ */
+function createMcpAgent(opts: {
+  bodyTimeout: number;
+  headersTimeout: number;
+  keepAliveTimeout?: number;
+  keepAliveMaxTimeout?: number;
+  connect?: Agent.Options['connect'];
+}): Agent {
+  const PROXY = process.env.PROXY;
+  if (!PROXY) {
+    return new Agent(opts as Agent.Options);
+  }
+  return new EnvHttpProxyAgent({
+    httpProxy: PROXY,
+    httpsProxy: PROXY,
+    bodyTimeout: opts.bodyTimeout,
+    headersTimeout: opts.headersTimeout,
+  }) as unknown as Agent;
+}
 
 function isStdioOptions(options: t.MCPOptions): options is t.StdioOptions {
   return 'command' in options;
@@ -588,7 +619,7 @@ export class MCPConnection extends EventEmitter {
     /** Capture only the fields needed by the fetch closure; see factory note above. */
     const agents = this.agents;
     const effectiveTimeout = timeout || DEFAULT_TIMEOUT;
-    const postAgent = new Agent({
+    const postAgent = createMcpAgent({
       bodyTimeout: effectiveTimeout,
       headersTimeout: effectiveTimeout,
       ...connectOpts,
@@ -597,7 +628,7 @@ export class MCPConnection extends EventEmitter {
 
     let getAgent: Agent | undefined;
     if (sseBodyTimeout != null) {
-      getAgent = new Agent({
+      getAgent = createMcpAgent({
         bodyTimeout: sseBodyTimeout,
         headersTimeout: effectiveTimeout,
         ...connectOpts,
@@ -615,7 +646,7 @@ export class MCPConnection extends EventEmitter {
      */
     const createSafeRedirectAgent = (bodyTimeout: number): Agent => {
       const redirectSSRFConnect = createSSRFSafeUndiciConnect();
-      const agent = new Agent({
+      const agent = createMcpAgent({
         bodyTimeout,
         headersTimeout: effectiveTimeout,
         connect: redirectSSRFConnect,
@@ -824,7 +855,7 @@ export class MCPConnection extends EventEmitter {
           const ssrfConnect = this.useSSRFProtection
             ? createSSRFSafeUndiciConnect(this.allowedAddresses, getUrlPort(url))
             : undefined;
-          const sseAgent = new Agent({
+          const sseAgent = createMcpAgent({
             bodyTimeout: sseTimeout,
             headersTimeout: sseTimeout,
             keepAliveTimeout: sseTimeout,
