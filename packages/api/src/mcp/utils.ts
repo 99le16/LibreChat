@@ -94,6 +94,39 @@ export function redactServerSecrets(config: ParsedServerConfig): Partial<ParsedS
     safe.oauth = safeOAuth;
   }
 
+  //
+  // Only DB-backed configs should have headers round-trip through the API. YAML configs
+  // (even those with secretHeaderKeys via SSEOptionsSchema/StreamableHTTPOptionsSchema)
+  // are excluded to prevent exposing env-resolved header values in API responses.
+  const rawHeaders = (config as ParsedServerConfig & { headers?: Record<string, string> }).headers;
+  const hasHeaders = !!rawHeaders && Object.keys(rawHeaders).length > 0;
+  const isDbBacked = config.dbId !== undefined;
+  const isLegacyDbHeaders = isDbBacked && hasHeaders && config.secretHeaderKeys === undefined;
+  // Treat as "UI-managed" only if DB-backed AND has headers or secretHeaderKeys.
+  const isUiManaged = isDbBacked && (config.secretHeaderKeys !== undefined || hasHeaders);
+
+  if (isUiManaged && rawHeaders) {
+    const maskedHeaders: Record<string, string> = {};
+    if (isLegacyDbHeaders) {
+      // Legacy DB configs with headers but no secretHeaderKeys: we cannot determine which
+      // headers are sensitive, so mask ALL values to prevent leaking potential secrets.
+      // Keys are preserved so the UI can display them (user can re-enter values on save,
+      // which triggers migration to the modern secretHeaderKeys format).
+      for (const k of Object.keys(rawHeaders)) {
+        maskedHeaders[k] = '';
+      }
+      (safe as ParsedServerConfig & { headers?: Record<string, string> }).headers = maskedHeaders;
+    } else {
+      // Modern configs with secretHeaderKeys: mask secret values, pass through non-secrets.
+      const secretKeys = new Set(config.secretHeaderKeys ?? []);
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        maskedHeaders[k] = secretKeys.has(k) ? '' : v;
+      }
+      (safe as ParsedServerConfig & { headers?: Record<string, string> }).headers = maskedHeaders;
+      safe.secretHeaderKeys = config.secretHeaderKeys ?? [];
+    }
+  }
+
   return Object.fromEntries(
     Object.entries(safe).filter(([, v]) => v !== undefined),
   ) as Partial<ParsedServerConfig>;
