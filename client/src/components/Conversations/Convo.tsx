@@ -168,6 +168,7 @@ export default function Conversation({
 
   const convoOptionsProps = {
     title,
+    isPinned: conversation.pinned === true,
     retainView,
     renameHandler: handleRename,
     isActiveConvo,
